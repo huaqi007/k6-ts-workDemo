@@ -57,13 +57,19 @@ services:
       K6_PROMETHEUS_RW_SERVER_URL: http://prometheus:9090/api/v1/write
       # 让 Trend 指标额外导出 p95/p99 分位（Grafana 直接查 *_p95）
       K6_PROMETHEUS_RW_TREND_STATS: "p(95),p(99),avg,min,max"
+      TESTID: ${TESTID:-demo}
+    # sh -c 包装：先等 DNS + Remote Write 端口就绪，再启动 k6
+    entrypoint:
+      - sh
+      - -c
     command:
-      - run
-      - /app/mixed-scenario.js
-      - --out
-      - experimental-prometheus-rw
-      - --tag
-      - testid=${TESTID:-demo}
+      - |
+        echo "==> Waiting for prometheus:9090 to be ready..."
+        for i in 1 2 3 4 5 6 7 8 9 10; do
+          wget -qO- http://prometheus:9090/-/ready > /dev/null 2>&1 && break || sleep 2
+          echo "  retry $i/10..."; [ $i -eq 10 ] && echo "WARN: prom still not ready"
+        done
+        exec k6 run /app/mixed-scenario.js --out experimental-prometheus-rw --tag testid=$TESTID
     depends_on:
       prometheus:
         condition: service_started
