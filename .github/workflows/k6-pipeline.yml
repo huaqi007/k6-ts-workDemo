@@ -1,0 +1,152 @@
+name: k6 Load Test Pipeline
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  IMAGE_NAME: k6-ts-workdemo
+  # ── 性能门禁阈值 ──
+  P95_THRESHOLD_MS: "800"    # http_req_duration P95 阈值（毫秒）
+  ERROR_THRESHOLD: "0.1"     # HTTP 错误率阈值（0.1 = 10%）
+
+jobs:
+  # ==========================================================================
+  # Job 1：多阶段构建镜像并校验体积 < 200MB
+  # ==========================================================================
+  build-image:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build multi-stage image
+        run: docker build -t ${{ env.IMAGE_NAME }}:${{ github.sha }} -f docker/Dockerfile.multistage .
+
+      - name: Assert image size < 200MB
+        run: |
+          SIZE_BYTES=$(docker image inspect ${{ env.IMAGE_NAME }}:${{ github.sha }} --format '{{.Size}}')
+          SIZE_MB=$(( SIZE_BYTES / 1024 / 1024 ))
+          echo "Image size: ${SIZE_MB} MB"
+          if [ "$SIZE_MB" -ge 200 ]; then
+            echo "❌ 镜像 ${SIZE_MB}MB ≥ 200MB 上限"
+            exit 1
+          fi
+          echo "✅ 镜像体积 ${SIZE_MB}MB < 200MB"
+
+      - name: Push to GHCR (main only)
+        if: github.event_name == 'push'
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
+          IMG=ghcr.io/${{ github.repository_owner }}/${{ env.IMAGE_NAME }}
+          docker tag ${{ env.IMAGE_NAME }}:${{ github.sha }} ${IMG}:${{ github.sha }}
+          docker tag ${{ env.IMAGE_NAME }}:${{ github.sha }} ${IMG}:latest
+          docker push ${IMG}:${{ github.sha }}
+          docker push ${IMG}:latest
+
+  # ==========================================================================
+  # Job 2：编译脚本 → 起靶机 → 跑 k6 → 性能门禁
+  # ==========================================================================
+  k6-loadtest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+
+      - name: Install & typecheck
+        run: |
+          npm ci
+          npm run typecheck
+
+      - name: Build k6 script (webpack)
+        run: |
+          npm run build
+          test -f dist/smoke-scenario.js
+          test -f dist/data/symbols.json
+          test -f dist/data/orders.json
+
+      - name: Start mock server
+        run: |
+          node scripts/mock-server.js &
+          for i in $(seq 1 10); do
+            curl -sf http://localhost:8080/api/v1/health && break || sleep 1
+          done
+          echo "Mock server ready"
+
+      - name: Run k6 (smoke scenario)
+        continue-on-error: true
+        run: |
+          mkdir -p k6-output && chmod 0777 k6-output
+          docker run --rm --network host \
+            -e BASE_URL=http://localhost:8080 \
+            -v ${{ github.workspace }}/dist:/app:ro \
+            -v ${{ github.workspace }}/k6-output:/output \
+            -w /output \
+            grafana/k6:latest \
+            run /app/smoke-scenario.js \
+            --tag testid=ci-${{ github.run_number }} \
+            --summary-export=/output/summary.json
+          ls -la k6-output/
+
+      - name: Performance Gate (P95 + Error Rate)
+        id: gate
+        run: |
+          if [ ! -f k6-output/summary.json ]; then
+            echo "❌ summary.json 未生成，k6 运行失败"
+            exit 1
+          fi
+
+          # 兼容不同 k6 版本的 summary-export 结构（.value 或 .values.rate）
+          P95=$(jq -r '.metrics.http_req_duration["p(95)"] // 0' k6-output/summary.json)
+          ORDER_P95=$(jq -r '.metrics.order_latency_ms["p(95)"] // 0' k6-output/summary.json)
+          ERROR=$(jq -r '.metrics.http_req_failed.value // .metrics.http_req_failed.values.rate // 0' k6-output/summary.json)
+
+          echo "P95(http)=${P95}ms | P95(order)=${ORDER_P95}ms | errorRate=${ERROR}"
+
+          PASS=1
+          if awk "BEGIN{exit !(${P95} > ${P95_THRESHOLD_MS})}"; then
+            echo "❌ P95 ${P95}ms 超过阈值 ${P95_THRESHOLD_MS}ms"
+            PASS=0
+          else
+            echo "✅ P95 ${P95}ms ≤ ${P95_THRESHOLD_MS}ms"
+          fi
+          if awk "BEGIN{exit !(${ERROR} > ${ERROR_THRESHOLD})}"; then
+            echo "❌ 错误率 ${ERROR} 超过阈值 ${ERROR_THRESHOLD}"
+            PASS=0
+          else
+            echo "✅ 错误率 ${ERROR} ≤ ${ERROR_THRESHOLD}"
+          fi
+
+          {
+            echo "## k6 性能门禁"
+            echo ""
+            echo "| 指标 | 实测 | 阈值 | 结果 |"
+            echo "|------|------|------|------|"
+            echo "| HTTP P95 | ${P95} ms | ${P95_THRESHOLD_MS} ms | $([ $PASS -eq 1 ] && echo PASS || echo see-below) |"
+            echo "| 下单 P95 | ${ORDER_P95} ms | - | - |"
+            echo "| 错误率 | ${ERROR} | ${ERROR_THRESHOLD} | - |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$PASS" -ne 1 ]; then
+            echo "❌ Performance Gate FAILED"
+            exit 1
+          fi
+          echo "✅ Performance Gate PASSED"
+
+      - name: Upload k6 results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: k6-results
+          path: k6-output/
+          retention-days: 7

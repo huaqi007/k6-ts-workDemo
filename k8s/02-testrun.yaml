@@ -1,0 +1,59 @@
+# ============================================================================
+# k6-operator TestRun — 分布式压测（parallelism = 4）
+# ----------------------------------------------------------------------------
+# k6-operator 会把这一个 TestRun 拆成 4 个 runner Pod 并行执行，
+# 对 arrival-rate 类执行器，rate / maxVUs 会被自动除以 parallelism 平均分配。
+#
+# 脚本来源：runner 镜像内已烘焙 /app/mixed-scenario.js + /app/data（多阶段构建）
+# 因此使用 spec.script.localFile，无需 ConfigMap 挂载 118KB 的 orders.json。
+#
+# 前置：
+#   1) 安装 k6-operator（见 README「k6-operator」小节）
+#   2) 构建并推送 runner 镜像到集群可拉取的 registry：
+#        docker build -t ghcr.io/huaqi007/k6-ts-workdemo:latest -f docker/Dockerfile.multistage .
+#        docker push ghcr.io/huaqi007/k6-ts-workdemo:latest
+#      （minikube 可改用：minikube image load k6-ts-workdemo:latest，并把 image 换成本地 tag）
+#   3) kubectl apply -f k8s/00-namespace.yaml -f k8s/01-mock-server.yaml
+#   4) kubectl apply -f k8s/02-testrun.yaml
+# ============================================================================
+apiVersion: k6.io/v1alpha1
+kind: TestRun
+metadata:
+  name: mixed-scenario-distributed
+  namespace: k6-demo
+spec:
+  # 并行度 = 4（要求 ≥ 4）：拆成 4 个 runner Pod 分担负载
+  parallelism: 4
+
+  # 脚本从 runner 镜像内读取（多阶段构建已烘焙）
+  script:
+    localFile: /app/mixed-scenario.js
+
+  # 传给每个 runner 的 k6 参数：推指标到 Prometheus + 打 testid 标签
+  arguments: >-
+    --out experimental-prometheus-rw
+    --tag testid=k8s-distributed
+
+  runner:
+    # 自定义多阶段镜像（含 dist 脚本 + data）。minikube 本地加载时可改为本地 tag 并配合 imagePullPolicy: IfNotPresent
+    image: ghcr.io/huaqi007/k6-ts-workdemo:latest
+    imagePullPolicy: IfNotPresent
+    env:
+      - name: BASE_URL
+        value: "http://mock.k6-demo.svc.cluster.local:8080"
+      - name: DATA_PATH
+        value: "/app/data"
+      - name: K6_PROMETHEUS_RW_SERVER_URL
+        value: "http://prometheus.k6-demo.svc.cluster.local:9090/api/v1/write"
+      - name: K6_PROMETHEUS_RW_TREND_STATS
+        value: "p(95),p(99),avg,min,max"
+    resources:
+      requests:
+        cpu: "250m"
+        memory: "256Mi"
+      limits:
+        cpu: "1000m"
+        memory: "1Gi"
+
+  # 测试结束后自动清理 Job/Pod（可选）
+  cleanup: post

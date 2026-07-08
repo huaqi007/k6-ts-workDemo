@@ -1,0 +1,16 @@
+# 编译产物与依赖
+node_modules
+dist
+# 版本控制与文档
+.git
+.github
+.gitignore
+*.md
+# 监控与编排配置（不进 k6 镜像）
+monitoring
+k8s
+docker-compose.yml
+# 杂项
+.DS_Store
+*.log
+k6-output

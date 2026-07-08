@@ -1,0 +1,30 @@
+# syntax=docker/dockerfile:1
+# ============================================================================
+# 多阶段构建：阶段1 编译 TypeScript → 阶段2 运行 k6
+# 最终镜像基于 grafana/k6（Alpine），不含 Node/node_modules，体积 < 200MB
+# ============================================================================
+
+# ── 阶段 1：编译 TypeScript（webpack 打包为单文件 JS）──
+FROM node:20-alpine AS builder
+WORKDIR /app
+
+# 仅先拷贝依赖清单，最大化利用 Docker 层缓存
+COPY package*.json ./
+RUN npm ci
+
+# 拷贝构建配置与源码后打包
+COPY tsconfig.json webpack.config.js ./
+COPY src/ ./src/
+# webpack 产出 dist/*.js，并把 open() 需要的 data/ 平铺到 dist/data
+RUN npm run build
+
+# ── 阶段 2：运行时（仅 k6 + 编译产物，无 Node）──
+FROM grafana/k6:latest
+WORKDIR /app
+
+# 只从 builder 复制 dist/（脚本 + data/），不含 node_modules
+COPY --from=builder /app/dist/ /app/
+
+# 默认执行完整混合场景；可在 compose / CLI 用 command 覆盖为 smoke-scenario.js
+ENTRYPOINT ["k6"]
+CMD ["run", "/app/mixed-scenario.js"]

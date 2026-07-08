@@ -1,0 +1,32 @@
+{
+  "name": "k6-ts-workdemo",
+  "version": "1.0.0",
+  "description": "云原生 k6 压测流水线：TS 编译 → 多阶段镜像 → docker-compose(k6+Prometheus+Grafana) → k6-operator → GitHub Actions 性能门禁",
+  "main": "index.js",
+  "scripts": {
+    "build": "webpack && rm -rf dist/data && cp -r src/data dist/data",
+    "typecheck": "tsc --noEmit",
+    "mock": "node scripts/mock-server.js",
+    "test:smoke": "k6 run dist/smoke-scenario.js",
+    "test:full": "k6 run dist/mixed-scenario.js"
+  },
+  "keywords": [
+    "k6",
+    "load-testing",
+    "typescript",
+    "prometheus",
+    "grafana",
+    "k6-operator",
+    "ci"
+  ],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "devDependencies": {
+    "@types/k6": "^2.0.0",
+    "ts-loader": "^9.6.2",
+    "typescript": "^6.0.3",
+    "webpack": "^5.108.3",
+    "webpack-cli": "^7.1.0"
+  }
+}

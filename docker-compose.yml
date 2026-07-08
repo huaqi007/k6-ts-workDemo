@@ -1,0 +1,74 @@
+# ============================================================================
+# 一键启动云原生压测栈：mock(靶机) + k6(压测) + Prometheus(指标) + Grafana(可视化)
+#   docker compose up --build            # 启动全栈并跑一次完整压测
+#   TESTID=run-42 docker compose up ...  # 自定义 testid（Grafana 变量按此过滤）
+# ============================================================================
+services:
+  # ── 靶机：内置最小 Mock API（health / ticker / order），无需 npm install ──
+  mock:
+    image: node:20-alpine
+    working_dir: /app
+    volumes:
+      - ./scripts:/app/scripts:ro
+    command: ["node", "/app/scripts/mock-server.js"]
+    ports:
+      - "8080:8080"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/api/v1/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  # ── 指标库：接收 k6 通过 Remote Write 推送的时序指标 ──
+  prometheus:
+    image: prom/prometheus:v2.53.2
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--web.enable-remote-write-receiver"    # 关键：接收 k6 push 数据
+      - "--enable-feature=native-histograms"
+
+  # ── 可视化：自动加载数据源 + k6 压测看板（P95/RPS/错误率 + testid 变量）──
+  grafana:
+    image: grafana/grafana:11.5.2
+    ports:
+      - "3000:3000"
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: "Admin"
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    depends_on:
+      - prometheus
+
+  # ── 压测引擎：多阶段构建的 k6 镜像，指标经 Remote Write 推给 Prometheus ──
+  k6:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.multistage
+    environment:
+      BASE_URL: http://mock:8080
+      K6_PROMETHEUS_RW_SERVER_URL: http://prometheus:9090/api/v1/write
+      # 让 Trend 指标额外导出 p95/p99 分位（Grafana 直接查 *_p95）
+      K6_PROMETHEUS_RW_TREND_STATS: "p(95),p(99),avg,min,max"
+    command:
+      - run
+      - /app/mixed-scenario.js
+      - --out
+      - experimental-prometheus-rw
+      - --tag
+      - testid=${TESTID:-demo}
+    depends_on:
+      prometheus:
+        condition: service_started
+      mock:
+        condition: service_healthy
+
+volumes:
+  prometheus_data:

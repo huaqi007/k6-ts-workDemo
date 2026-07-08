@@ -1,0 +1,6 @@
+node_modules/
+dist/
+k6-output/
+*.log
+.DS_Store
+.claude/

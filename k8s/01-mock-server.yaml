@@ -1,0 +1,108 @@
+# ============================================================================
+# 集群内靶机：Mock API（health / ticker / order）
+# 供 k6-operator 的 TestRun 在集群内部压测，Service 名为 mock:8080
+# ============================================================================
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mock-server
+  namespace: k6-demo
+data:
+  mock-server.js: |
+    // 集群内 Mock API Server — 与 scripts/mock-server.js 保持一致
+    const http = require('http');
+    const PORT = 8080;
+    function randomPrice(base) {
+      return Math.round(base * (0.98 + Math.random() * 0.04) * 100) / 100;
+    }
+    const server = http.createServer((req, res) => {
+      res.setHeader('Content-Type', 'application/json');
+      if (req.method === 'GET' && req.url === '/api/v1/health') {
+        res.writeHead(200);
+        return res.end(JSON.stringify({ status: 'ok' }));
+      }
+      if (req.method === 'GET' && req.url.startsWith('/api/v1/ticker/')) {
+        const symbol = req.url.split('/').pop();
+        res.writeHead(200);
+        return res.end(JSON.stringify({ symbol, price: randomPrice(65000), timestamp: Date.now() }));
+      }
+      if (req.method === 'POST' && req.url === '/api/v1/order') {
+        let body = '';
+        req.on('data', (chunk) => { body += chunk; });
+        req.on('end', () => {
+          if (Math.random() < 0.05) {
+            res.writeHead(500);
+            return res.end(JSON.stringify({ error: 'Internal server error' }));
+          }
+          try {
+            const order = JSON.parse(body);
+            res.writeHead(200);
+            res.end(JSON.stringify({
+              orderId: `order-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              symbol: order.symbol || 'BTC-USDT', status: 'NEW', filledQty: 0,
+            }));
+          } catch (e) {
+            res.writeHead(400);
+            res.end(JSON.stringify({ code: 'INVALID_JSON' }));
+          }
+        });
+        return;
+      }
+      res.writeHead(404);
+      res.end(JSON.stringify({ error: 'Not found' }));
+    });
+    server.listen(PORT, '0.0.0.0', () => console.log(`Mock API on :${PORT}`));
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mock
+  namespace: k6-demo
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: mock
+  template:
+    metadata:
+      labels:
+        app: mock
+    spec:
+      containers:
+        - name: mock
+          image: node:20-alpine
+          command: ["node", "/app/mock-server.js"]
+          ports:
+            - containerPort: 8080
+          volumeMounts:
+            - name: script
+              mountPath: /app
+          readinessProbe:
+            httpGet:
+              path: /api/v1/health
+              port: 8080
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "64Mi"
+            limits:
+              cpu: "500m"
+              memory: "128Mi"
+      volumes:
+        - name: script
+          configMap:
+            name: mock-server
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mock
+  namespace: k6-demo
+spec:
+  selector:
+    app: mock
+  ports:
+    - port: 8080
+      targetPort: 8080

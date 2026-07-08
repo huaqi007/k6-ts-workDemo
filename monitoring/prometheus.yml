@@ -1,0 +1,15 @@
+# prometheus.yml
+# ============================================================================
+# k6 通过 Remote Write（--out experimental-prometheus-rw）主动推送指标，
+# 因此这里无需 scrape_configs。启动参数 --web.enable-remote-write-receiver
+# 由 docker-compose command 传入以开启接收端点 /api/v1/write。
+# ============================================================================
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+# 如需额外采集系统指标（Node Exporter 等），在此追加 scrape_configs。
+scrape_configs:
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
