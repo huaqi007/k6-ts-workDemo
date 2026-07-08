@@ -69,7 +69,7 @@ services:
           wget -qO- http://prometheus:9090/-/ready > /dev/null 2>&1 && break || sleep 2
           echo "  retry $i/10..."; [ $i -eq 10 ] && echo "WARN: prom still not ready"
         done
-        exec k6 run /app/mixed-scenario.js --out experimental-prometheus-rw --tag testid=$TESTID
+        exec k6 run /app/mixed-scenario.js --out experimental-prometheus-rw --tag testid=$$TESTID
     depends_on:
       prometheus:
         condition: service_started
